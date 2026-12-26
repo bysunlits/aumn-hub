@@ -34,9 +34,18 @@ impl Db {
         match version {
             0 => {
                 transaction.execute_batch(include_str!("../migrations/0001_init.sql"))?;
-                transaction.pragma_update(None, "user_version", 1)?;
+                transaction.execute_batch(include_str!(
+                    "../migrations/0002_accounts_and_subscriptions.sql"
+                ))?;
+                transaction.pragma_update(None, "user_version", 2)?;
             }
-            1 => {}
+            1 => {
+                transaction.execute_batch(include_str!(
+                    "../migrations/0002_accounts_and_subscriptions.sql"
+                ))?;
+                transaction.pragma_update(None, "user_version", 2)?;
+            }
+            2 => {}
             _ => {
                 return Err(Error::internal(format!(
                     "Unsupported hub.db schema version {version}"

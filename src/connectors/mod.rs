@@ -3,6 +3,8 @@ mod feishu;
 mod generic;
 mod slack;
 
+use std::sync::Arc;
+
 use axum::{
     Json,
     extract::{Request, State},
@@ -14,7 +16,7 @@ use crate::{
     AppState,
     auth::{Auth, LocalSocket, header},
     error::{Error, Result},
-    types::{NewEvent, SOURCES},
+    types::{NewEvent, SOURCES, validate_account_name},
 };
 
 pub(crate) const MAX_WEBHOOK_BODY: usize = 1024 * 1024;
@@ -37,24 +39,59 @@ pub(crate) async fn webhook(
     request: Request,
 ) -> Result<Json<Value>> {
     let source = crate::path(source)?;
+    handle_webhook(state, source, None, request).await
+}
+
+pub(crate) async fn webhook_account(
+    State(state): State<AppState>,
+    keys: crate::RestPath<(String, String)>,
+    request: Request,
+) -> Result<Json<Value>> {
+    let (source, account) = crate::path(keys)?;
+    validate_account_name(&account).map_err(Error::bad_request)?;
+    handle_webhook(state, source, Some(account), request).await
+}
+
+async fn handle_webhook(
+    state: AppState,
+    source: String,
+    requested_account: Option<String>,
+    request: Request,
+) -> Result<Json<Value>> {
     if !SOURCES.contains(&source.as_str()) {
         return Err(Error::not_found("Unknown webhook source"));
     }
     let (parts, body) = request.into_parts();
     let local = parts.extensions.get::<LocalSocket>().is_some();
     let native = matches!(source.as_str(), "slack" | "feishu");
-    if !native {
-        state.auth.webhook(&source, &parts.headers, local)?;
-    }
+    let account = if native {
+        if requested_account.is_some() {
+            return Err(Error::not_found("Unknown webhook source"));
+        }
+        String::new()
+    } else {
+        state
+            .auth
+            .webhook(&source, requested_account.as_deref(), &parts.headers, local)?
+    };
     let body = crate::read_body(body, MAX_WEBHOOK_BODY).await?;
     let raw =
         std::str::from_utf8(&body).map_err(|_| Error::bad_request("Body must be UTF-8 JSON"))?;
     let inbound = normalize(&source, &state.auth, &parts.headers, raw)?;
     match inbound {
         Inbound::Event(event) => {
-            let receipt = state.db.ingest(source, *event, raw.to_owned()).await?;
+            let outcome = state
+                .db
+                .ingest_for_account(source, account, *event, raw.to_owned())
+                .await?;
+            if let Some(ev) = outcome.event {
+                let _ = state.events.send(Arc::new(ev));
+            }
+            if outcome.enqueued_deliveries > 0 {
+                state.push_notify.notify_one();
+            }
             Ok(Json(
-                serde_json::to_value(receipt).map_err(Error::internal)?,
+                serde_json::to_value(outcome.receipt).map_err(Error::internal)?,
             ))
         }
         Inbound::Challenge(challenge) => Ok(Json(json!({"challenge": challenge}))),

@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 use axum::{
     extract::FromRequestParts,
@@ -11,7 +11,7 @@ use crate::{
     AppState,
     config::Config,
     error::{Error, Result},
-    types::SOURCES,
+    types::{SOURCES, validate_account_name},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,6 +20,7 @@ pub struct Permissions {
     pub mcp: bool,
     pub conversations_write: bool,
     pub cursors_write: bool,
+    pub subscriptions_write: bool,
 }
 
 impl Permissions {
@@ -28,6 +29,7 @@ impl Permissions {
         mcp: true,
         conversations_write: false,
         cursors_write: false,
+        subscriptions_write: false,
     };
 
     pub const READ_WRITE: Self = Self {
@@ -35,6 +37,7 @@ impl Permissions {
         mcp: true,
         conversations_write: true,
         cursors_write: true,
+        subscriptions_write: true,
     };
 
     pub fn parse_list(items: &[String]) -> std::result::Result<Self, String> {
@@ -46,6 +49,7 @@ impl Permissions {
             mcp: false,
             conversations_write: false,
             cursors_write: false,
+            subscriptions_write: false,
         };
         for item in items {
             let slot = match item.as_str() {
@@ -53,6 +57,7 @@ impl Permissions {
                 "mcp" => &mut perms.mcp,
                 "conversations:write" => &mut perms.conversations_write,
                 "cursors:write" => &mut perms.cursors_write,
+                "subscriptions:write" => &mut perms.subscriptions_write,
                 other => return Err(format!("Unknown token permission {other}")),
             };
             if *slot {
@@ -111,57 +116,85 @@ impl Transports {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Scope {
     ReadWrite,
     Reader,
     Custom(Permissions),
-    Webhook(&'static str),
+    Webhook {
+        source: &'static str,
+        account: Option<Arc<str>>,
+    },
 }
 
 impl Scope {
+    pub fn webhook(source: &'static str) -> Self {
+        Self::Webhook {
+            source,
+            account: None,
+        }
+    }
+
+    pub fn webhook_account(source: &'static str, account: impl Into<Arc<str>>) -> Self {
+        Self::Webhook {
+            source,
+            account: Some(account.into()),
+        }
+    }
+
     pub fn parse(value: &str) -> std::result::Result<Self, String> {
         match value {
             "readwrite" => Ok(Self::ReadWrite),
             "reader" | "readonly" => Ok(Self::Reader),
             other => {
-                let source = other
+                let rest = other
                     .strip_prefix("webhook:")
-                    .and_then(|name| SOURCES.iter().copied().find(|source| *source == name))
+                    .ok_or_else(|| format!("Unknown token scope {other}"))?;
+                let (source_name, account) = match rest.split_once(':') {
+                    Some((source_name, acct)) => (source_name, Some(acct)),
+                    None => (rest, None),
+                };
+                let source = SOURCES
+                    .iter()
+                    .copied()
+                    .find(|source| *source == source_name)
                     .ok_or_else(|| format!("Unknown token scope {other}"))?;
                 if matches!(source, "feishu" | "slack") {
                     return Err(format!("Configure {source} native signature verification"));
                 }
-                Ok(Self::Webhook(source))
+                let account = account
+                    .map(|acct| validate_account_name(acct).map(Arc::<str>::from))
+                    .transpose()?;
+                Ok(Self::Webhook { source, account })
             }
         }
     }
 
-    pub fn permissions(self) -> Option<Permissions> {
+    pub fn permissions(&self) -> Option<Permissions> {
         match self {
             Self::ReadWrite => Some(Permissions::READ_WRITE),
             Self::Reader => Some(Permissions::READ_ONLY),
-            Self::Custom(perms) => Some(perms),
-            Self::Webhook(_) => None,
+            Self::Custom(perms) => Some(*perms),
+            Self::Webhook { .. } => None,
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TokenGrant {
     pub scope: Scope,
     pub transports: Transports,
 }
 
 impl TokenGrant {
-    pub const fn new(scope: Scope) -> Self {
+    pub fn new(scope: Scope) -> Self {
         Self {
             scope,
             transports: Transports::ALL,
         }
     }
 
-    pub const fn with_transports(scope: Scope, transports: Transports) -> Self {
+    pub fn with_transports(scope: Scope, transports: Transports) -> Self {
         Self { scope, transports }
     }
 }
@@ -252,6 +285,20 @@ impl Auth {
         })
     }
 
+    pub fn configured_accounts(&self) -> Vec<(String, String)> {
+        let mut set = BTreeSet::new();
+        for (_, grant) in self.tokens.iter() {
+            if let Scope::Webhook {
+                source,
+                account: Some(account),
+            } = &grant.scope
+            {
+                set.insert(((*source).to_owned(), account.to_string()));
+            }
+        }
+        set.into_iter().collect()
+    }
+
     fn bearer_grant(&self, headers: &HeaderMap) -> Result<TokenGrant> {
         let mut values = headers.get_all(header::AUTHORIZATION).iter();
         let token = values
@@ -267,19 +314,35 @@ impl Auth {
         let mut grant = None;
         for (expected, candidate) in self.tokens.iter() {
             if equal(&digest, expected) {
-                grant = Some(*candidate);
+                grant = Some(candidate.clone());
             }
         }
         grant.ok_or_else(Error::unauthorized)
     }
 
-    pub(crate) fn webhook(&self, source: &str, headers: &HeaderMap, local: bool) -> Result<()> {
+    pub(crate) fn webhook(
+        &self,
+        source: &str,
+        requested_account: Option<&str>,
+        headers: &HeaderMap,
+        local: bool,
+    ) -> Result<String> {
         let grant = self.bearer_grant(headers)?;
         if !grant.transports.allows(local) {
             return Err(Error::forbidden());
         }
         match grant.scope {
-            Scope::Webhook(allowed) if allowed == source => Ok(()),
+            Scope::Webhook {
+                source: allowed,
+                account,
+            } if allowed == source => match (requested_account, account) {
+                (Some(requested), Some(token_account)) if requested == token_account.as_ref() => {
+                    Ok(requested.to_owned())
+                }
+                (None, Some(token_account)) => Ok(token_account.to_string()),
+                (None, None) => Ok(String::new()),
+                _ => Err(Error::forbidden()),
+            },
             _ => Err(Error::forbidden()),
         }
     }
@@ -315,6 +378,13 @@ impl ClientAuth {
     pub fn require_cursors_write(self) -> Result<()> {
         self.0
             .cursors_write
+            .then_some(())
+            .ok_or_else(Error::forbidden)
+    }
+
+    pub fn require_subscriptions_write(self) -> Result<()> {
+        self.0
+            .subscriptions_write
             .then_some(())
             .ok_or_else(Error::forbidden)
     }

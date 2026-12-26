@@ -14,7 +14,9 @@ use crate::{
     db::Db,
     error::{Error, Result},
     read_body,
-    types::{ContextQuery, ConversationsQuery, InboxQuery, MAX_LIMIT, POLICIES, SOURCES},
+    types::{
+        CHAT_TYPES, ContextQuery, ConversationsQuery, InboxQuery, MAX_LIMIT, POLICIES, SOURCES,
+    },
 };
 
 const MODERN: &str = "2026-07-28";
@@ -334,12 +336,16 @@ const TOOL_NAMES: [&str; 4] = [
 fn tools() -> Vec<Value> {
     let limit = json!({"type":"integer","minimum":1,"maximum":MAX_LIMIT});
     let source = json!({"type":"string","enum":SOURCES});
+    let chat_type = json!({"type":"string","enum":CHAT_TYPES});
     let policy = json!({"type":"string","enum":POLICIES});
     let mut search = json!({
         "after_id":{"type":"integer","minimum":0},
         "to_id":{"type":"integer","minimum":0},
         "consumer":{"type":"string"},
-        "source":source, "conversation_id":{"type":"string"},
+        "source":source,
+        "account":{"type":"string"},
+        "conversation_id":{"type":"string"},
+        "chat_type":chat_type,
         "policy":policy,"exclude_policy":policy,"limit":limit
     });
     let unread = search.clone();
@@ -360,13 +366,13 @@ fn tools() -> Vec<Value> {
         tool(
             TOOL_NAMES[2],
             "Read messages around an event in the same conversation.",
-            json!({"source":source,"conversation_id":{"type":"string"},"around_id":{"type":"integer","minimum":1},"limit":limit}),
+            json!({"source":source,"account":{"type":"string"},"conversation_id":{"type":"string"},"around_id":{"type":"integer","minimum":1},"limit":limit}),
             &["source", "conversation_id", "around_id"],
         ),
         tool(
             TOOL_NAMES[3],
             "List source conversations and their current aliases and policies.",
-            json!({"source":source,"policy":policy,"limit":limit,"offset":{"type":"integer","minimum":0}}),
+            json!({"source":source,"account":{"type":"string"},"policy":policy,"limit":limit,"offset":{"type":"integer","minimum":0}}),
             &[],
         ),
     ]

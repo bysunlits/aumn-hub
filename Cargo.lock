@@ -99,6 +99,7 @@ dependencies = [
  "base64 0.22.1",
  "cbc",
  "clap",
+ "futures-util",
  "hex",
  "hmac",
  "http-body-util",

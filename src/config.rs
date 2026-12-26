@@ -183,10 +183,10 @@ pub fn initialize_profile(
          # Tokens are loaded from process env first, then this profile's secrets.env (mode 0600).\n\
          # Both UDS and TCP require Bearer authentication.\n\
          # Default keys:\n\
-         #   - scope = \"readwrite\": read, MCP, conversation updates, and cursor ack/rewind (UDS & TCP)\n\
+         #   - scope = \"readwrite\": read, MCP, conversation/cursor/subscription writes (UDS & TCP)\n\
          #   - scope = \"reader\" (alias \"readonly\"): read and MCP only (strictly read-only)\n\
-         #   - scope = \"webhook:<source>\": ingest only for that source (dingtalk, email, custom)\n\
-         # Customize keys with `permissions = [\"read\", \"mcp\", \"conversations:write\", \"cursors:write\"]`\n\
+         #   - scope = \"webhook:<source>\" or \"webhook:<source>:<account>\": ingest only (e.g. webhook:dingtalk:work)\n\
+         # Customize keys with `permissions = [\"read\", \"mcp\", \"conversations:write\", \"cursors:write\", \"subscriptions:write\"]`\n\
          # and/or `transports = [\"uds\", \"tcp\"]`.\n\n\
          [[tokens]]\n\
          scope = \"webhook:dingtalk\"\n\
@@ -209,12 +209,16 @@ pub fn initialize_profile(
     })
 }
 
-fn random_hex_32() -> Result<String, String> {
-    let mut bytes = [0u8; 32];
+pub(crate) fn random_hex(len_bytes: usize) -> Result<String, String> {
+    let mut bytes = vec![0u8; len_bytes];
     let mut file = File::open("/dev/urandom").map_err(|err| format!("open /dev/urandom: {err}"))?;
     file.read_exact(&mut bytes)
         .map_err(|err| format!("read /dev/urandom: {err}"))?;
     Ok(hex::encode(bytes))
+}
+
+fn random_hex_32() -> Result<String, String> {
+    random_hex(32)
 }
 
 fn write_private_noclobber(target: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -295,7 +299,7 @@ impl Config {
         ))
     }
 
-    pub fn resolve_cli_token(&self, for_uds: bool, needs_cursor_write: bool) -> Option<String> {
+    pub fn resolve_cli_token(&self, for_uds: bool, write_intent: CliWriteIntent) -> Option<String> {
         if let Some(token) = env_nonempty_trimmed("AUMN_HUB_TOKEN") {
             return Some(token);
         }
@@ -320,7 +324,7 @@ impl Config {
             let Ok(secret) = self.lookup_secret(&entry.env) else {
                 continue;
             };
-            let score = cli_token_score(perms, needs_cursor_write);
+            let score = cli_token_score(perms, write_intent);
             if best.as_ref().is_none_or(|(current, _)| score > *current) {
                 best = Some((score, secret));
             }
@@ -329,25 +333,48 @@ impl Config {
     }
 }
 
-fn cli_token_score(perms: Permissions, needs_cursor_write: bool) -> u8 {
-    if needs_cursor_write {
-        if perms.cursors_write && perms.read {
-            4
-        } else if perms.cursors_write {
-            3
-        } else if perms.read {
-            2
-        } else {
-            1
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CliWriteIntent {
+    ReadOnly,
+    CursorWrite,
+    SubscriptionWrite,
+}
+
+fn cli_token_score(perms: Permissions, intent: CliWriteIntent) -> u8 {
+    match intent {
+        CliWriteIntent::CursorWrite => {
+            if perms.cursors_write && perms.read {
+                4
+            } else if perms.cursors_write {
+                3
+            } else if perms.read {
+                2
+            } else {
+                1
+            }
         }
-    } else if perms.read && perms.cursors_write {
-        4
-    } else if perms.read {
-        3
-    } else if perms.mcp {
-        2
-    } else {
-        1
+        CliWriteIntent::SubscriptionWrite => {
+            if perms.subscriptions_write && perms.read {
+                4
+            } else if perms.subscriptions_write {
+                3
+            } else if perms.read {
+                2
+            } else {
+                1
+            }
+        }
+        CliWriteIntent::ReadOnly => {
+            if perms.read && perms.cursors_write {
+                4
+            } else if perms.read {
+                3
+            } else if perms.mcp {
+                2
+            } else {
+                1
+            }
+        }
     }
 }
 

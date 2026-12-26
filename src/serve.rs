@@ -27,8 +27,11 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
     let tcp = TcpListener::bind(listen).await?;
     let (unix, _socket_guard) = bind_socket(&config.uds_path)?;
     let state = AppState::from_config(&config)?;
+    let stop = state.stopping.clone();
+    let stopped_http = stop.subscribe();
+    let stopped_uds = stop.subscribe();
+    let push_handle = state.spawn_push_dispatcher();
 
-    let (stop, stopped) = watch::channel(false);
     tokio::spawn(async move {
         tokio::select! {
             _ = terminate.recv() => {}
@@ -39,9 +42,12 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
 
     tracing::info!(tcp = %tcp.local_addr()?, uds = %config.uds_path.display(), "Hub listening");
     let http = axum::serve(tcp, router(state.clone(), false))
-        .with_graceful_shutdown(shutdown(stopped.clone()));
-    let socket = axum::serve(unix, router(state, true)).with_graceful_shutdown(shutdown(stopped));
-    tokio::try_join!(http.into_future(), socket.into_future())?;
+        .with_graceful_shutdown(shutdown(stopped_http));
+    let socket =
+        axum::serve(unix, router(state, true)).with_graceful_shutdown(shutdown(stopped_uds));
+    let serve_result = tokio::try_join!(http.into_future(), socket.into_future());
+    let _ = push_handle.await;
+    serve_result?;
     Ok(())
 }
 

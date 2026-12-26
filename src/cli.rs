@@ -7,8 +7,8 @@ use std::{
 };
 
 use aumn_hub::{
-    config::{self, Config},
-    types::{ContextQuery, CursorUpdate, InboxQuery},
+    config::{self, CliWriteIntent, Config},
+    types::{ContextQuery, CursorUpdate, InboxQuery, NewSubscription, StreamQuery},
 };
 use clap::{Args, Parser, Subcommand};
 use reqwest::{Client, Method, Url};
@@ -63,6 +63,11 @@ pub enum Command {
         /// Path of a new SQLite snapshot file.
         destination: PathBuf,
     },
+    /// List configured and observed source accounts (e.g. DingTalk accounts).
+    Accounts {
+        #[arg(long)]
+        json: bool,
+    },
     /// List the newest messages in descending ID order.
     List {
         #[command(flatten)]
@@ -91,10 +96,32 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Stream new messages in real time over SSE.
+    Watch {
+        #[arg(long)]
+        consumer: Option<String>,
+        #[arg(long)]
+        after_id: Option<i64>,
+        #[command(flatten)]
+        selection: Selection,
+        /// Optional keyword filter.
+        #[arg(long, short = 'q')]
+        q: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Manage persistent real-time webhook push subscriptions.
+    Subscribe {
+        #[command(subcommand)]
+        command: SubscribeCommand,
+    },
     /// Read messages on either side of an event in a conversation.
     Context {
         #[arg(long)]
         source: String,
+        /// Optional named source account (e.g. a DingTalk account name).
+        #[arg(long)]
+        account: Option<String>,
         #[arg(long, visible_alias = "conversation-id")]
         cid: String,
         #[arg(long)]
@@ -113,6 +140,59 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+}
+
+#[derive(Subcommand)]
+pub enum SubscribeCommand {
+    /// List configured push subscriptions.
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create a persistent real-time webhook push subscription.
+    Add(Box<SubscribeAddArgs>),
+    /// Delete a push subscription by ID or name.
+    Remove { id: String },
+    /// List recent deliveries for a subscription.
+    Deliveries {
+        id: String,
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long)]
+        limit: Option<u32>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Re-queue dead-letter deliveries for a subscription.
+    Replay {
+        id: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Args)]
+pub struct SubscribeAddArgs {
+    #[arg(long)]
+    name: String,
+    #[arg(long)]
+    target_url: String,
+    #[arg(long)]
+    bearer_token: Option<String>,
+    #[arg(long)]
+    bearer_token_env: Option<String>,
+    #[arg(long)]
+    signing_secret: Option<String>,
+    #[arg(long)]
+    signing_secret_env: Option<String>,
+    #[command(flatten)]
+    selection: Selection,
+    #[arg(long)]
+    keyword: Option<String>,
+    #[arg(long)]
+    disabled: bool,
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Args)]
@@ -134,9 +214,15 @@ pub struct Selection {
     /// Only messages from this source.
     #[arg(long)]
     source: Option<String>,
+    /// Only messages from this named source account (e.g. a DingTalk account).
+    #[arg(long)]
+    account: Option<String>,
     /// Only messages from this conversation.
     #[arg(long, visible_alias = "conversation-id")]
     cid: Option<String>,
+    /// Only messages with this chat_type (single, group, channel, system, unknown).
+    #[arg(long)]
+    chat_type: Option<String>,
     /// Only conversations with this policy.
     #[arg(long)]
     policy: Option<String>,
@@ -149,7 +235,9 @@ impl From<Selection> for InboxQuery {
     fn from(selection: Selection) -> Self {
         Self {
             source: selection.source,
+            account: selection.account,
             conversation_id: selection.cid,
+            chat_type: selection.chat_type,
             policy: selection.policy,
             exclude_policy: selection.exclude_policy,
             ..Self::default()
@@ -206,17 +294,59 @@ impl Cli {
                     .into(),
             );
         }
-        let needs_cursor_write = matches!(self.command, Command::Ack { .. });
+        let write_intent = match &self.command {
+            Command::Ack { .. } => CliWriteIntent::CursorWrite,
+            Command::Subscribe {
+                command:
+                    SubscribeCommand::Add { .. }
+                    | SubscribeCommand::Remove { .. }
+                    | SubscribeCommand::Replay { .. },
+            } => CliWriteIntent::SubscriptionWrite,
+            _ => CliWriteIntent::ReadOnly,
+        };
+        let streaming = matches!(self.command, Command::Watch { .. });
         let client = LocalClient::new(
             maybe_config.as_ref(),
             self.socket,
             self.url,
-            needs_cursor_write,
+            write_intent,
+            streaming,
         )?;
-        let (request, json) = match self.command {
-            Command::Init { .. } | Command::Serve | Command::Backup { .. } => {
-                unreachable!("init/serve/backup are handled before the client runtime")
+
+        if let Command::Watch {
+            consumer,
+            after_id,
+            selection,
+            q,
+            json,
+        } = self.command
+        {
+            let query = StreamQuery {
+                after_id,
+                consumer,
+                source: selection.source,
+                account: selection.account,
+                conversation_id: selection.cid,
+                chat_type: selection.chat_type,
+                policy: selection.policy,
+                exclude_policy: selection.exclude_policy,
+                q,
+            };
+            return watch_stream(&client, query, json).await;
+        }
+
+        let (request, json, expect_empty) = match self.command {
+            Command::Init { .. }
+            | Command::Serve
+            | Command::Backup { .. }
+            | Command::Watch { .. } => {
+                unreachable!("handled earlier")
             }
+            Command::Accounts { json } => (
+                client.request(Method::GET, &["v1", "accounts"]),
+                json,
+                false,
+            ),
             Command::List {
                 selection,
                 before_id,
@@ -232,6 +362,7 @@ impl Cli {
                 (
                     client.request(Method::GET, &["v1", "inbox"]).query(&query),
                     json,
+                    false,
                 )
             }
             Command::Unread { filters, json } => {
@@ -242,6 +373,7 @@ impl Cli {
                 (
                     client.request(Method::GET, &["v1", "inbox"]).query(&query),
                     json,
+                    false,
                 )
             }
             Command::Search {
@@ -259,10 +391,82 @@ impl Cli {
                 (
                     client.request(Method::GET, &["v1", "inbox"]).query(&params),
                     json,
+                    false,
                 )
             }
+            Command::Subscribe { command } => match command {
+                SubscribeCommand::List { json } => (
+                    client.request(Method::GET, &["v1", "subscriptions"]),
+                    json,
+                    false,
+                ),
+                SubscribeCommand::Add(args) => {
+                    let SubscribeAddArgs {
+                        name,
+                        target_url,
+                        bearer_token,
+                        bearer_token_env,
+                        signing_secret,
+                        signing_secret_env,
+                        selection,
+                        keyword,
+                        disabled,
+                        json,
+                    } = *args;
+                    let body = NewSubscription {
+                        name,
+                        enabled: Some(!disabled),
+                        target_url,
+                        bearer_token,
+                        bearer_token_env,
+                        signing_secret,
+                        signing_secret_env,
+                        source: selection.source,
+                        account: selection.account,
+                        conversation_id: selection.cid,
+                        chat_type: selection.chat_type,
+                        policy: selection.policy,
+                        exclude_policy: selection.exclude_policy,
+                        keyword,
+                    };
+                    (
+                        client
+                            .request(Method::POST, &["v1", "subscriptions"])
+                            .json(&body),
+                        json,
+                        false,
+                    )
+                }
+                SubscribeCommand::Remove { id } => (
+                    client.request(Method::DELETE, &["v1", "subscriptions", &id]),
+                    false,
+                    true,
+                ),
+                SubscribeCommand::Deliveries {
+                    id,
+                    status,
+                    limit,
+                    json,
+                } => {
+                    let mut req =
+                        client.request(Method::GET, &["v1", "subscriptions", &id, "deliveries"]);
+                    if let Some(status) = status {
+                        req = req.query(&[("status", status)]);
+                    }
+                    if let Some(limit) = limit {
+                        req = req.query(&[("limit", limit)]);
+                    }
+                    (req, json, false)
+                }
+                SubscribeCommand::Replay { id, json } => (
+                    client.request(Method::POST, &["v1", "subscriptions", &id, "replay"]),
+                    json,
+                    false,
+                ),
+            },
             Command::Context {
                 source,
+                account,
                 cid,
                 around_id,
                 limit,
@@ -270,6 +474,7 @@ impl Cli {
             } => {
                 let params = ContextQuery {
                     source,
+                    account,
                     conversation_id: cid,
                     around_id,
                     limit,
@@ -279,6 +484,7 @@ impl Cli {
                         .request(Method::GET, &["v1", "inbox", "context"])
                         .query(&params),
                     json,
+                    false,
                 )
             }
             Command::Ack { consumer, id, json } => {
@@ -292,6 +498,7 @@ impl Cli {
                         .request(Method::POST, &["v1", "consumers", &consumer, "ack"])
                         .json(&update),
                     json,
+                    false,
                 )
             }
         };
@@ -300,6 +507,9 @@ impl Cli {
             .await
             .map_err(|error| client.transport_error(error))?;
         let status = response.status();
+        if expect_empty && status.is_success() {
+            return Ok(());
+        }
         let body: Value = response.json().await?;
         if !status.is_success() {
             let code = body["error"]["code"].as_str().unwrap_or("request_failed");
@@ -314,16 +524,55 @@ impl Cli {
             writeln!(output)?;
         } else if let Some(events) = body["events"].as_array() {
             for event in events {
+                write_event_line(&mut output, event)?;
+            }
+        } else if let Some(accounts) = body["accounts"].as_array() {
+            for acct in accounts {
                 writeln!(
                     output,
-                    "{}\t{}\t{}\t{}\t{}",
-                    event["id"],
-                    safe_text(&event["source"]),
-                    safe_text(&event["display_title"]),
-                    safe_text(&event["sender_name"]),
-                    safe_text(&event["body"]),
+                    "{}\t{}\t{}\t{}",
+                    safe_text(&acct["source"]),
+                    safe_text(&acct["account"]),
+                    acct["event_count"],
+                    acct["conversation_count"],
                 )?;
             }
+        } else if let Some(subs) = body["subscriptions"].as_array() {
+            for sub in subs {
+                writeln!(
+                    output,
+                    "{}\t{}\t{}\t{}",
+                    safe_text(&sub["id"]),
+                    safe_text(&sub["name"]),
+                    if sub["enabled"].as_bool().unwrap_or(false) {
+                        "enabled"
+                    } else {
+                        "disabled"
+                    },
+                    safe_text(&sub["target_url"]),
+                )?;
+            }
+        } else if let Some(deliveries) = body["deliveries"].as_array() {
+            for item in deliveries {
+                writeln!(
+                    output,
+                    "{}\t{}\t{}\t{}",
+                    item["id"],
+                    item["event_id"],
+                    safe_text(&item["status"]),
+                    item["attempts"],
+                )?;
+            }
+        } else if body.get("target_url").is_some() {
+            writeln!(
+                output,
+                "{}\t{}\t{}",
+                safe_text(&body["id"]),
+                safe_text(&body["name"]),
+                safe_text(&body["target_url"]),
+            )?;
+        } else if body.get("replayed").is_some() {
+            writeln!(output, "{}", body["replayed"])?;
         } else {
             writeln!(
                 output,
@@ -335,6 +584,80 @@ impl Cli {
         output.flush()?;
         Ok(())
     }
+}
+
+async fn watch_stream(
+    client: &LocalClient,
+    query: StreamQuery,
+    json: bool,
+) -> Result<(), Box<dyn Error>> {
+    let mut response = client
+        .request(Method::GET, &["v1", "inbox", "stream"])
+        .header("accept", "text/event-stream")
+        .query(&query)
+        .send()
+        .await
+        .map_err(|error| client.transport_error(error))?;
+    let status = response.status();
+    if !status.is_success() {
+        let body: Value = response.json().await?;
+        let code = body["error"]["code"].as_str().unwrap_or("request_failed");
+        let detail = body["error"]["message"]
+            .as_str()
+            .unwrap_or("Hub stream failed");
+        return Err(format!("{status} {code}: {detail}").into());
+    }
+    let mut buffer = String::new();
+    let mut data_lines: Vec<String> = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        buffer.push_str(&String::from_utf8_lossy(&chunk));
+        while let Some(pos) = buffer.find('\n') {
+            let line = buffer[..pos].trim_end_matches('\r').to_owned();
+            buffer.drain(..=pos);
+            if line.is_empty() {
+                if !data_lines.is_empty() {
+                    let payload = data_lines.join("\n");
+                    data_lines.clear();
+                    emit_stream_event(&payload, json)?;
+                }
+            } else if let Some(rest) = line.strip_prefix("data:") {
+                data_lines.push(rest.strip_prefix(' ').unwrap_or(rest).to_owned());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn emit_stream_event(payload: &str, json: bool) -> Result<(), Box<dyn Error>> {
+    let mut stdout = io::stdout().lock();
+    if json {
+        writeln!(stdout, "{payload}")?;
+    } else if let Ok(event) = serde_json::from_str::<Value>(payload) {
+        write_event_line(&mut stdout, &event)?;
+    } else {
+        writeln!(stdout, "{payload}")?;
+    }
+    stdout.flush()?;
+    Ok(())
+}
+
+fn write_event_line(output: &mut impl Write, event: &Value) -> io::Result<()> {
+    let source = safe_text(&event["source"]);
+    let account = safe_text(&event["account"]);
+    let origin = if account.is_empty() {
+        source
+    } else {
+        format!("{source}:{account}")
+    };
+    writeln!(
+        output,
+        "{}\t{}\t{}\t{}\t{}",
+        event["id"],
+        origin,
+        safe_text(&event["display_title"]),
+        safe_text(&event["sender_name"]),
+        safe_text(&event["body"]),
+    )
 }
 
 fn safe_text(value: &Value) -> String {
@@ -358,11 +681,13 @@ impl LocalClient {
         config: Option<&Config>,
         socket: Option<PathBuf>,
         url: Option<Url>,
-        needs_cursor_write: bool,
+        write_intent: CliWriteIntent,
+        streaming: bool,
     ) -> Result<Self, Box<dyn Error>> {
         let builder = Client::builder()
             .no_proxy()
-            .redirect(reqwest::redirect::Policy::none());
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(5));
         let (client, base, resolved_socket) = if let Some(base) = url {
             let loopback = base.host_str().is_some_and(|host| {
                 host == "localhost"
@@ -381,8 +706,12 @@ impl LocalClient {
             {
                 return Err("--url must be an HTTPS or loopback HTTP origin".into());
             }
-            let client = builder.timeout(Duration::from_secs(15)).build()?;
-            (client, base, None)
+            let builder = if streaming {
+                builder
+            } else {
+                builder.timeout(Duration::from_secs(15))
+            };
+            (builder.build()?, base, None)
         } else {
             let sock = match socket {
                 Some(path) => path,
@@ -391,17 +720,24 @@ impl LocalClient {
                     .uds_path
                     .clone(),
             };
-            let client = builder
-                .timeout(Duration::from_secs(5))
+            let builder = builder
                 .tls_built_in_root_certs(false)
-                .unix_socket(sock.clone())
-                .build()?;
-            (client, Url::parse("http://localhost")?, Some(sock))
+                .unix_socket(sock.clone());
+            let builder = if streaming {
+                builder
+            } else {
+                builder.timeout(Duration::from_secs(5))
+            };
+            (
+                builder.build()?,
+                Url::parse("http://localhost")?,
+                Some(sock),
+            )
         };
 
         let for_uds = resolved_socket.is_some();
         let token = match config {
-            Some(cfg) => cfg.resolve_cli_token(for_uds, needs_cursor_write),
+            Some(cfg) => cfg.resolve_cli_token(for_uds, write_intent),
             None => std::env::var("AUMN_HUB_TOKEN")
                 .ok()
                 .filter(|token| !token.trim().is_empty()),

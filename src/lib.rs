@@ -3,12 +3,13 @@ pub mod config;
 pub mod db;
 pub mod error;
 pub mod inbox;
+pub mod subscriptions;
 pub mod types;
 
 mod connectors;
 mod mcp;
 
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 use axum::{
     Extension, Json, Router,
@@ -17,37 +18,71 @@ use axum::{
         Path, Query, State,
         rejection::{JsonRejection, PathRejection, QueryRejection},
     },
-    http::{HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::map_response,
     response::Response,
     routing::{any, get, patch, post, put},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::sync::{Notify, broadcast, watch};
 
 use auth::{Auth, ClientAuth, LocalSocket};
 use config::Config;
 use db::Db;
 use error::{Error, Result};
 use types::{
-    ConsumerBacklog, ConsumerCursor, ContextQuery, Conversation, ConversationPatch,
-    ConversationsQuery, CursorUpdate, EventContext, EventPage, InboxEvent, InboxQuery,
+    AccountSummary, ConsumerBacklog, ConsumerCursor, ContextQuery, Conversation, ConversationPatch,
+    ConversationsQuery, CursorUpdate, DeliveriesQuery, EventContext, EventPage, InboxEvent,
+    InboxQuery, NewSubscription, StreamQuery, Subscription, SubscriptionDelivery,
+    SubscriptionPatch,
 };
+
+const EVENT_BROADCAST_CAPACITY: usize = 1024;
 
 #[derive(Clone)]
 pub struct AppState {
     pub db: Db,
     pub auth: Auth,
     pub mcp_allowed_origins: Arc<[String]>,
+    pub secrets: Arc<BTreeMap<String, String>>,
+    pub events: broadcast::Sender<Arc<InboxEvent>>,
+    pub push_notify: Arc<Notify>,
+    pub stopping: watch::Sender<bool>,
 }
 
 impl AppState {
+    pub fn new(db: Db, auth: Auth, mcp_allowed_origins: Vec<String>) -> Self {
+        let (events, _) = broadcast::channel(EVENT_BROADCAST_CAPACITY);
+        let (stopping, _) = watch::channel(false);
+        Self {
+            db,
+            auth,
+            mcp_allowed_origins: mcp_allowed_origins.into(),
+            secrets: Arc::new(BTreeMap::new()),
+            events,
+            push_notify: Arc::new(Notify::new()),
+            stopping,
+        }
+    }
+
     pub fn from_config(config: &Config) -> std::result::Result<Self, Box<dyn std::error::Error>> {
-        Ok(Self {
-            auth: Auth::from_config(config)?,
-            db: Db::open(&config.db_path)?,
-            mcp_allowed_origins: config.mcp_allowed_origins.clone().into(),
-        })
+        let mut state = Self::new(
+            Db::open(&config.db_path)?,
+            Auth::from_config(config)?,
+            config.mcp_allowed_origins.clone(),
+        );
+        state.secrets = Arc::new(config.secrets.clone());
+        Ok(state)
+    }
+
+    pub fn spawn_push_dispatcher(&self) -> tokio::task::JoinHandle<()> {
+        subscriptions::spawn_push_dispatcher(
+            self.db.clone(),
+            self.secrets.clone(),
+            self.push_notify.clone(),
+            self.stopping.subscribe(),
+        )
     }
 }
 
@@ -55,18 +90,43 @@ pub fn router(state: AppState, unix_socket: bool) -> Router {
     let mut app = Router::new()
         .route("/healthz", get(health))
         .route("/webhooks/{source}", post(connectors::webhook))
+        .route(
+            "/webhooks/{source}/{account}",
+            post(connectors::webhook_account),
+        )
+        .route("/v1/accounts", get(accounts))
         .route("/v1/inbox", get(inbox))
-        .route("/v1/inbox/{id}", get(detail))
+        .route("/v1/inbox/stream", get(stream))
         .route("/v1/inbox/context", get(context))
+        .route("/v1/inbox/{id}", get(detail))
         .route("/v1/conversations", get(conversations))
         .route(
             "/v1/conversations/{source}/{cid}",
             patch(patch_conversation),
         )
+        .route(
+            "/v1/conversations/{source}/{account}/{cid}",
+            patch(patch_conversation_account),
+        )
         .route("/v1/consumers/{id}", get(consumer))
         .route("/v1/consumers/{id}/backlog", get(backlog))
         .route("/v1/consumers/{id}/ack", post(ack))
         .route("/v1/consumers/{id}/cursor", put(set_cursor))
+        .route(
+            "/v1/subscriptions",
+            get(list_subscriptions).post(create_subscription),
+        )
+        .route(
+            "/v1/subscriptions/{id}",
+            get(get_subscription)
+                .patch(patch_subscription)
+                .delete(delete_subscription),
+        )
+        .route(
+            "/v1/subscriptions/{id}/deliveries",
+            get(subscription_deliveries),
+        )
+        .route("/v1/subscriptions/{id}/replay", post(replay_subscription))
         .route("/mcp", any(mcp::handle))
         .method_not_allowed_fallback(|| async {
             Error::new(
@@ -138,6 +198,19 @@ fn json_body<T>(input: RestJson<T>) -> Result<T> {
     })
 }
 
+#[derive(Serialize)]
+struct AccountList {
+    accounts: Vec<AccountSummary>,
+}
+
+async fn accounts(auth: ClientAuth, State(app): State<AppState>) -> Result<Json<AccountList>> {
+    auth.require_read()?;
+    let configured = app.auth.configured_accounts();
+    Ok(Json(AccountList {
+        accounts: app.db.accounts(configured).await?,
+    }))
+}
+
 async fn inbox(
     auth: ClientAuth,
     State(app): State<AppState>,
@@ -145,6 +218,16 @@ async fn inbox(
 ) -> Result<Json<EventPage>> {
     auth.require_read()?;
     Ok(Json(app.db.inbox(query(input)?).await?))
+}
+
+async fn stream(
+    auth: ClientAuth,
+    State(app): State<AppState>,
+    headers: HeaderMap,
+    input: RestQuery<StreamQuery>,
+) -> Result<Response> {
+    auth.require_read()?;
+    subscriptions::stream_inbox(app, headers, query(input)?).await
 }
 
 #[derive(Deserialize)]
@@ -197,17 +280,40 @@ async fn conversations(
     }))
 }
 
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct AccountQuery {
+    account: Option<String>,
+}
+
 async fn patch_conversation(
     auth: ClientAuth,
     State(app): State<AppState>,
     keys: RestPath<(String, String)>,
+    acct: RestQuery<AccountQuery>,
     input: RestJson<ConversationPatch>,
 ) -> Result<Json<Conversation>> {
     auth.require_conversations_write()?;
     let (source, cid) = path(keys)?;
+    let account = query(acct)?.account.unwrap_or_default();
     Ok(Json(
         app.db
-            .patch_conversation(source, cid, json_body(input)?)
+            .patch_conversation_for_account(source, account, cid, json_body(input)?)
+            .await?,
+    ))
+}
+
+async fn patch_conversation_account(
+    auth: ClientAuth,
+    State(app): State<AppState>,
+    keys: RestPath<(String, String, String)>,
+    input: RestJson<ConversationPatch>,
+) -> Result<Json<Conversation>> {
+    auth.require_conversations_write()?;
+    let (source, account, cid) = path(keys)?;
+    Ok(Json(
+        app.db
+            .patch_conversation_for_account(source, account, cid, json_body(input)?)
             .await?,
     ))
 }
@@ -267,4 +373,98 @@ async fn update_cursor(
             .update_cursor(path(id)?, json_body(input)?, is_ack)
             .await?,
     ))
+}
+
+#[derive(Serialize)]
+struct SubscriptionList {
+    subscriptions: Vec<Subscription>,
+}
+
+async fn list_subscriptions(
+    auth: ClientAuth,
+    State(app): State<AppState>,
+) -> Result<Json<SubscriptionList>> {
+    auth.require_read()?;
+    Ok(Json(SubscriptionList {
+        subscriptions: app.db.list_subscriptions().await?,
+    }))
+}
+
+async fn create_subscription(
+    auth: ClientAuth,
+    State(app): State<AppState>,
+    input: RestJson<NewSubscription>,
+) -> Result<(StatusCode, Json<Subscription>)> {
+    auth.require_subscriptions_write()?;
+    let created = app.db.create_subscription(json_body(input)?).await?;
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+async fn get_subscription(
+    auth: ClientAuth,
+    State(app): State<AppState>,
+    id: RestPath<String>,
+) -> Result<Json<Subscription>> {
+    auth.require_read()?;
+    Ok(Json(app.db.get_subscription(path(id)?).await?))
+}
+
+async fn patch_subscription(
+    auth: ClientAuth,
+    State(app): State<AppState>,
+    id: RestPath<String>,
+    input: RestJson<SubscriptionPatch>,
+) -> Result<Json<Subscription>> {
+    auth.require_subscriptions_write()?;
+    let updated = app
+        .db
+        .patch_subscription(path(id)?, json_body(input)?)
+        .await?;
+    if updated.enabled {
+        app.push_notify.notify_one();
+    }
+    Ok(Json(updated))
+}
+
+async fn delete_subscription(
+    auth: ClientAuth,
+    State(app): State<AppState>,
+    id: RestPath<String>,
+) -> Result<StatusCode> {
+    auth.require_subscriptions_write()?;
+    app.db.delete_subscription(path(id)?).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Serialize)]
+struct DeliveryList {
+    deliveries: Vec<SubscriptionDelivery>,
+}
+
+async fn subscription_deliveries(
+    auth: ClientAuth,
+    State(app): State<AppState>,
+    id: RestPath<String>,
+    input: RestQuery<DeliveriesQuery>,
+) -> Result<Json<DeliveryList>> {
+    auth.require_read()?;
+    Ok(Json(DeliveryList {
+        deliveries: app
+            .db
+            .subscription_deliveries(path(id)?, query(input)?)
+            .await?,
+    }))
+}
+
+async fn replay_subscription(
+    auth: ClientAuth,
+    State(app): State<AppState>,
+    id: RestPath<String>,
+) -> Result<Json<Value>> {
+    auth.require_subscriptions_write()?;
+    let replayed = app.db.replay_subscription(path(id)?).await?;
+    if replayed > 0 {
+        app.push_notify.notify_one();
+    }
+    Ok(Json(json!({"ok": true, "replayed": replayed})))
 }
