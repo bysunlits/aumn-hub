@@ -9,17 +9,29 @@ mcp_allowed_origins = []
 # Both UDS and TCP require Bearer authentication.
 #
 # Built-in scopes:
-#   - "readwrite": read + mcp + conversations:write + cursors:write (UDS & TCP; default for CLI, desktop & MCP)
+#   - "readwrite": read + mcp + conversations:write + cursors:write + subscriptions:write
+#                  (UDS & TCP; default for CLI, desktop & MCP)
 #   - "reader" (alias "readonly"): read + mcp only (strictly read-only, UDS & TCP)
 #   - "webhook:<source>": ingest only for that source (dingtalk, email, custom)
+#   - "webhook:<source>:<account>": ingest only for a named account within this hub instance
+#     (e.g. "webhook:dingtalk:school" and "webhook:dingtalk:work", orthogonal to profile)
 #
 # You can also define custom keys with explicit `permissions` and/or `transports`:
-#   permissions = ["read", "mcp", "conversations:write", "cursors:write"]
+#   permissions = ["read", "mcp", "conversations:write", "cursors:write", "subscriptions:write"]
 #   transports = ["uds", "tcp"]
 
 [[tokens]]
 scope = "webhook:dingtalk"
 env = "WEBHOOK_SECRET"
+
+# Multi-DingTalk accounts inside one hub instance (distinct credentials per account):
+# [[tokens]]
+# scope = "webhook:dingtalk:school"
+# env = "DINGTALK_SCHOOL_SECRET"
+#
+# [[tokens]]
+# scope = "webhook:dingtalk:work"
+# env = "DINGTALK_WORK_SECRET"
 
 [[tokens]]
 scope = "readwrite"
@@ -35,7 +47,7 @@ env = "HUB_READER_TOKEN"
 # env = "HUB_LOCAL_AGENT_TOKEN"
 # transports = ["uds"]
 
-# Example: custom desktop triage key (read + MCP + alias/policy, no cursor writes)
+# Example: custom desktop triage key (read + MCP + alias/policy, no cursor/subscription writes)
 # [[tokens]]
 # env = "HUB_DESKTOP_TRIAGE_TOKEN"
 # permissions = ["read", "mcp", "conversations:write"]

@@ -123,8 +123,8 @@ systemctl list-timers 'aumn-hub-backup@*'
 ## momora 升级与历史回灌
 
 1. 备份 `/opt/dingtalk/config` 中的原脚本、配置和旧队列。
-2. 将 `edge/momora-forwarder/notify_forwarder.py` 和 `spool.py` 放入 `/opt/dingtalk/config`，将 `config.json` 的 `webhook_url` 与 `secret` 指向目标 Profile 的公网入口（例如 `https://hub.aumnertic.top/webhooks/dingtalk`）与该 Profile 的 `WEBHOOK_SECRET`。
-3. 如需合并旧 D1 导出数据，必须显式传入 `--url` 与对应 Profile 的 `WEBHOOK_SECRET`：
+2. 将 `edge/momora-forwarder/notify_forwarder.py` 和 `spool.py` 放入 `/opt/dingtalk/config`，将 `config.json` 的 `webhook_url` 与 `secret` 指向目标 Profile 的公网入口（单账户如 `https://hub.aumnertic.top/webhooks/dingtalk` 配 `WEBHOOK_SECRET`；同一 Profile 接入多个钉钉账户时，在 `hub.toml` 添加 `scope = "webhook:dingtalk:<account>"` 钥匙，并把每个钉钉容器的 `webhook_url` 分别指向 `https://hub.aumnertic.top/webhooks/dingtalk/<account>` 配对应账户的密钥）。
+3. 如需合并旧 D1 导出数据，必须显式传入 `--url`（支持 `/webhooks/dingtalk` 或 `/webhooks/dingtalk/<account>`）与对应密钥：
 
 ```bash
 WEBHOOK_SECRET=<profile_webhook_secret> \

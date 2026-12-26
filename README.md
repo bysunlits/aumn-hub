@@ -44,9 +44,9 @@ kill "$hub_pid"
 
 `init` 默认会在 `secrets.env` 中生成三把独立钥匙，并在 `hub.toml` 中声明：
 
-- **读写钥匙**（`HUB_READWRITE_TOKEN`，`scope = "readwrite"`）：拥有完整客户端权限（`read`、`mcp`、`conversations:write`、`cursors:write`），在 UDS 与 TCP/HTTPS 下均可用。**默认情况下，MCP、桌面端客户端、远程 CLI 和本机 Agent 均可直接使用读写钥匙**。
-- **只读钥匙**（`HUB_READER_TOKEN`，`scope = "reader"`，别名 `"readonly"`）：严格只读（`read` + `mcp`），在 UDS 与 TCP 下均禁止修改会话备注/策略和推进/回拨游标（返回 `403`）。如需给桌面端 MCP 或监控脚本最小只读权限，可直接分发此钥匙。
-- **Webhook 写入钥匙**（如 `WEBHOOK_SECRET`，`scope = "webhook:dingtalk"`）：仅限向对应来源的 `POST /webhooks/{source}` 写入，无法访问任何查询或 MCP 接口。
+- **读写钥匙**（`HUB_READWRITE_TOKEN`，`scope = "readwrite"`）：拥有完整客户端权限（`read`、`mcp`、`conversations:write`、`cursors:write`、`subscriptions:write`），在 UDS 与 TCP/HTTPS 下均可用。**默认情况下，MCP、桌面端客户端、远程 CLI 和本机 Agent 均可直接使用读写钥匙**。
+- **只读钥匙**（`HUB_READER_TOKEN`，`scope = "reader"`，别名 `"readonly"`）：严格只读（`read` + `mcp`，包含读取 `/v1/accounts`、实时订阅 `/v1/inbox/stream`、查看推送订阅列表），在 UDS 与 TCP 下均禁止修改会话、游标或推送订阅（返回 `403`）。如需给桌面端 MCP 或监控脚本最小只读权限，可直接分发此钥匙。
+- **Webhook 写入钥匙**（如 `WEBHOOK_SECRET`，`scope = "webhook:dingtalk"` 或具名账户 `scope = "webhook:dingtalk:<account>"`）：仅限向对应来源（及对应账户）的 `POST /webhooks/{source}` / `POST /webhooks/{source}/{account}` 写入，无法访问任何查询或 MCP 接口。
 
 用户可以在 `hub.toml` 的 `[[tokens]]` 中自由增删任意数量的钥匙，自定义环境变量名、细粒度权限组合（`permissions`）以及允许的传输通道（`transports`）：
 
@@ -69,28 +69,85 @@ env = "HUB_DESKTOP_TRIAGE_TOKEN"
 permissions = ["read", "mcp", "conversations:write"]
 ```
 
-可选 `permissions` 值：`read`、`mcp`、`conversations:write`、`cursors:write`（与 `scope` 二选一）；可选 `transports` 值：`uds`、`tcp`（省略时默认两者均允许）。
+可选 `permissions` 值：`read`、`mcp`、`conversations:write`、`cursors:write`、`subscriptions:write`（与 `scope` 二选一）；可选 `transports` 值：`uds`、`tcp`（省略时默认两者均允许）。
+
+## 多钉钉账户（单 Hub 内按账户隔离）
+
+Profile 隔离的是不同的 `aumn-hub` 用户/实例；在**同一个 Hub Profile 内**，可以同时接入多个具名钉钉账户（例如 `school`、`work`），每个账户使用独立的写入钥匙与会话/幂等空间，互不串消息、互不覆盖群备注：
+
+```toml
+# hub.toml
+[[tokens]]
+scope = "webhook:dingtalk:school"
+env = "WEBHOOK_DINGTALK_SCHOOL"
+
+[[tokens]]
+scope = "webhook:dingtalk:work"
+env = "WEBHOOK_DINGTALK_WORK"
+```
+
+- 边缘转发器分别投递到 `POST /webhooks/dingtalk/school`（带 `$WEBHOOK_DINGTALK_SCHOOL`）与 `POST /webhooks/dingtalk/work`（带 `$WEBHOOK_DINGTALK_WORK`）。具名钥匙跨账户投递会返回 `403`；若仍投递到旧路径 `POST /webhooks/dingtalk`，会自动按该钥匙归属打上账户标签。原有未命名的 `webhook:dingtalk` 钥匙保持 100% 向后兼容。
+- 账户名格式为 ASCII 字母或数字开头、仅含 `A-Za-z0-9_-`（1–64 字符）。
+- 查询与 MCP 均支持按账户和聊天类型过滤：
+  ```bash
+  aumn-hub --profile dev accounts
+  aumn-hub --profile dev list --source dingtalk --account school --chat-type group
+  aumn-hub --profile dev search 报名表 --account school --json
+  ```
+
+## 新消息实时推送（SSE 与 Webhook 推送订阅）
+
+`aumn-hub` 提供两种互补的新消息实时推送机制（均可在同一 Hub 内按 `source` / `account` / `conversation_id` / `chat_type` / `policy` / `exclude_policy` / `keyword` 过滤）：
+
+1. **实时流订阅（SSE + `aumn-hub watch`）**：客户端按需连接 `GET /v1/inbox/stream`（仅需 `read` 权限，支持 `Last-Event-ID`、`after_id` 或 `consumer` 断线补发），适合终端、桌面客户端、脚本或长连接监听：
+   ```bash
+   # 实时监听 school 钉钉账户（排除静音群），有新消息立刻输出
+   aumn-hub --profile dev watch --source dingtalk --account school --exclude-policy mute
+   # 输出 NDJSON 供下游脚本消费
+   aumn-hub --profile dev watch --account school --json
+   ```
+2. **持久化 Webhook 推送订阅（`/v1/subscriptions` + `aumn-hub subscribe`）**：服务端在消息入库的**同一个 SQLite 事务**内将匹配事件写入持久投递队列表 `subscription_deliveries`，由后台推送协程实时发出 `POST` 请求（带 `Idempotency-Key`、可选 `Authorization: Bearer` 与 HMAC-SHA256 `X-Aumn-Hub-Signature: v1=...` 签名），临时故障自动指数退避重试（最多 8 次），失败进入死信并支持一键 `replay`：
+   ```bash
+   # 新增一条推送订阅（也可直接推给另一个 Hub 的 /webhooks/custom 实现跨 Hub 实时同步）
+   aumn-hub --profile dev subscribe add \
+     --name school-signup \
+     --target-url https://receiver.example/hook \
+     --source dingtalk --account school --chat-type group --keyword 报名 \
+     --bearer-token "$PUSH_TARGET_TOKEN" --signing-secret "$PUSH_SIGNING_SECRET"
+
+   aumn-hub --profile dev subscribe list
+   aumn-hub --profile dev subscribe deliveries school-signup --status dead_letter
+   aumn-hub --profile dev subscribe replay school-signup
+   ```
 
 ## REST API
 
 | 接口 | 契约 | 所需权限 |
 |---|---|---|
 | `GET /healthz` | 返回服务名和 `latest_event_id` | 无 |
-| `POST /webhooks/{source}` | 入库及已存在的相同外部 ID 都返回 200，以及 `ok`、`id`、`duplicate` | `webhook:<source>` 或原生验签 |
-| `GET /v1/inbox` | 返回 `events`、`next_cursor`、`latest_event_id`、`has_more` | `read` |
+| `POST /webhooks/{source}` | 入库及已存在的相同外部 ID 都返回 200，以及 `ok`、`id`、`duplicate`（具名钥匙还会带 `account`） | `webhook:<source>`、`webhook:<source>:<account>` 或原生验签 |
+| `POST /webhooks/{source}/{account}` | 具名账户入库，按 `(source, account, external_id)` 独立去重与隔离会话 | `webhook:<source>:<account>` |
+| `GET /v1/accounts` | 列出已配置及已入库的来源/账户汇总（事件数、会话数、最新事件 ID） | `read` |
+| `GET /v1/inbox` | 返回 `events`、`next_cursor`、`latest_event_id`、`has_more`，支持 `account`、`chat_type` 等过滤 | `read` |
+| `GET /v1/inbox/stream` | 实时 SSE 新消息流（`event: message`），支持 `Last-Event-ID` / `after_id` / `consumer` 断线补发与过滤 | `read` |
 | `GET /v1/inbox/{id}` | 返回单条事件。附 `include_raw=1` 时，`raw_json` 保留原始 UTF-8 请求体字符串 | `read` |
-| `GET /v1/inbox/context` | 要求 `source`、`conversation_id`、`around_id`。返回按 ID 升序排列的上下文，`limit` 包含锚点 | `read` |
-| `GET /v1/conversations` | 返回 `conversations`，支持 `source`、`policy`、`limit`、`offset` | `read` |
-| `PATCH /v1/conversations/{source}/{cid}` | 修改 `alias` 或 `policy`。将 `alias` 设为 `null` 可清除备注 | `conversations:write` |
+| `GET /v1/inbox/context` | 要求 `source`、`conversation_id`、`around_id`（可选 `account`）。返回按 ID 升序排列的同账户上下文，`limit` 包含锚点 | `read` |
+| `GET /v1/conversations` | 返回 `conversations`，支持 `source`、`account`、`chat_type`、`policy`、`limit`、`offset` | `read` |
+| `PATCH /v1/conversations/{source}/{cid}` | 修改默认账户会话的 `alias` 或 `policy`。将 `alias` 设为 `null` 可清除备注 | `conversations:write` |
+| `PATCH /v1/conversations/{source}/{account}/{cid}` | 修改具名账户会话的 `alias` 或 `policy` | `conversations:write` |
 | `GET /v1/consumers/{id}` | 返回消费者游标。消费者第一次读取时默认位点为 0 | `read` |
 | `GET /v1/consumers/{id}/backlog` | 返回消费者未确认积压总数与分来源统计 | `read` |
 | `POST /v1/consumers/{id}/ack` | 接收 `{"id":123}`，位点只会单调前进。可带 `meta` 对象 | `cursors:write` |
 | `PUT /v1/consumers/{id}/cursor` | 设置显式位点。向后移动需同时提交 `"rewind":true` | `cursors:write` |
-| `POST /mcp` | 无会话 Streamable HTTP。工具为 `inbox_unread`、`inbox_search`、`inbox_context`、`conversations_list` | `mcp` |
+| `GET /v1/subscriptions`、`GET /v1/subscriptions/{id}` | 列出或查看实时 Webhook 推送订阅（凭据不回显，仅返回 `has_bearer_token` / `has_signing_secret`） | `read` |
+| `POST /v1/subscriptions`、`PATCH /v1/subscriptions/{id}`、`DELETE /v1/subscriptions/{id}` | 创建、修改/启停或删除实时 Webhook 推送订阅（目标 URL 仅限 HTTPS 或本机回环 HTTP） | `subscriptions:write` |
+| `GET /v1/subscriptions/{id}/deliveries` | 查看推送投递记录（支持 `status=pending\|delivered\|dead_letter`、`limit`） | `read` |
+| `POST /v1/subscriptions/{id}/replay` | 将该订阅下的 `dead_letter` 投递重新入队并立即触发推送 | `subscriptions:write` |
+| `POST /mcp` | 无会话 Streamable HTTP。工具为 `inbox_unread`、`inbox_search`、`inbox_context`、`conversations_list`（均支持 `account` / `chat_type`） | `mcp` |
 
 增量查询带 `after_id` 或 `consumer` 时按 ID 升序返回。显式 `after_id` 优先，`to_id` 是包含的上界。可把第一次调用的 `latest_event_id` 用作后续分页的固定上界。查询只返回下一页所需的 `next_cursor`，处理成功后由调用方 ACK。查询与显式回拨都不会删除消息。常规查询默认从最新事件开始。
 
-支持按 `source`、`conversation_id`、`policy` 和 `exclude_policy` 过滤，比如 `?policy!=mute`。搜索 `q` 接收普通文本，按分词后的关键词匹配 FTS5 并同时匹配会话备注。`display_title` 优先显示备注，原始会话名保存在 `conversation_title`。列表默认 50 条，上下文默认 15 条，单次最多 200 条。
+支持按 `source`、`account`、`conversation_id`、`chat_type`、`policy` 和 `exclude_policy` 过滤，比如 `?policy!=mute`。搜索 `q` 接收普通文本，按分词后的关键词匹配 FTS5 并同时匹配会话备注。`display_title` 优先显示备注，原始会话名保存在 `conversation_title`。列表默认 50 条，上下文默认 15 条，单次最多 200 条。
 
 普通 HTTP 错误返回 `{"error":{"code":"…","message":"…"}}`，MCP RPC 错误使用 JSON-RPC 错误对象。
 
@@ -100,11 +157,11 @@ permissions = ["read", "mcp", "conversations:write"]
 
 | 来源 | 接入方式 | 幂等键 |
 |---|---|---|
-| 钉钉 | `webhook:dingtalk` Bearer，兼容 momora 转发的 `actions`、`content`、`hints` 等字段 | `cid:mid`，其次为 `delivery_id`。无稳定 ID 的旧载荷按原始请求 SHA-256 去重 |
+| 钉钉 | `webhook:dingtalk` 或多账户 `webhook:dingtalk:<account>` Bearer（`/webhooks/dingtalk/{account}`），兼容 momora 转发的 `actions`、`content`、`hints` 等字段 | `(account, cid:mid)`，其次为 `delivery_id`。无稳定 ID 的旧载荷按原始请求 SHA-256 去重 |
 | 飞书 | `im.message.receive_v1` 加密事件订阅。配置验证 Token 和 Encrypt Key，处理 URL challenge、请求签名及 AES 解密 | `message_id` |
 | Slack | Events API。配置 Signing Secret 并订阅 `message.*` 或 `app_mention`。按原始请求验 HMAC 和时间戳 | `event_id` |
 | 邮件 | 邮件转发器使用 `webhook:email` Bearer 投递 JSON | 优先 `external_id` 或 `message_id` |
-| 通用 | `webhook:custom` Bearer 投递规范化 JSON | 优先 `external_id`，其次为 `delivery_id` 或 `Idempotency-Key` |
+| 通用 | `webhook:custom` Bearer 投递规范化 JSON（可直接作为跨 Hub Webhook 推送的目标） | 优先 `external_id`，其次为 `delivery_id` 或 `Idempotency-Key` |
 
 飞书和 Slack 使用各自的原生签名协议。两者都可在 `config/hub.example.toml` 开启，密钥来源为进程环境变量或同目录 `secrets.env`。[飞书事件接收](https://open.feishu.cn/document/server-docs/event-subscription-guide/event-subscription-configure-/encrypt-key-encryption-configuration-case) · [Slack 请求验签](https://docs.slack.dev/authentication/verifying-requests-from-slack/)
 
