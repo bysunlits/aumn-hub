@@ -266,6 +266,60 @@ class ForwarderTests(unittest.TestCase):
         self.assertEqual(len({entry[0] for entry in requests[:3]}), 1)
         self.assertNotEqual(requests[3][0], requests[0][0])
 
+    def test_named_dingtalk_account_path_requires_receipt_and_warms_connection(self):
+        requests = []
+        replies = iter([b"not-a-receipt", b'{"ok":true,"id":7,"duplicate":false,"account":"work"}'])
+
+        class Receiver(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def reply(self, body=b""):
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                requests.append(("GET", self.path))
+                self.reply()
+
+            def do_POST(self):
+                _ = self.rfile.read(int(self.headers["Content-Length"]))
+                requests.append(("POST", self.path))
+                self.reply(next(replies))
+
+            def log_message(self, *_):
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Receiver) as server, Spool(self.database) as queue:
+            worker = threading.Thread(target=server.serve_forever)
+            worker.start()
+            now = 20_000
+            sender = Sender(queue, self.settings, clock=lambda: now)
+            try:
+                url = f"http://127.0.0.1:{server.server_port}/webhooks/dingtalk/work"
+                self.write_config(url)
+                # Idle step warms /healthz even for named account path.
+                self.assertEqual(sender.step(), 1)
+                queue.enqueue({"content": "account-scoped"})
+                # First reply is invalid receipt -> stays queued for retry.
+                self.assertGreater(sender.step(), 0)
+                row = queue.next()
+                self.assertIsNotNone(row)
+                now = row["retry_at_ms"]
+                # Second reply is valid receipt -> dequeued.
+                self.assertEqual(sender.step(), 0)
+                self.assertIsNone(queue.next())
+            finally:
+                sender.close()
+                server.shutdown()
+                worker.join()
+
+        self.assertEqual(
+            requests,
+            [("GET", "/healthz"), ("POST", "/webhooks/dingtalk/work"), ("POST", "/webhooks/dingtalk/work")],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

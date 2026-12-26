@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import random
+import re
 import signal
 import sqlite3
 import sys
@@ -32,6 +33,11 @@ IDLE_PROBE_SECONDS = 30
 MAX_RESPONSE_BYTES = 64 * 1024
 NOTIFICATIONS = "org.freedesktop.Notifications"
 DINGTALK_PATH = "/webhooks/dingtalk"
+DINGTALK_PATH_RE = re.compile(r"^/webhooks/dingtalk(?:/[A-Za-z0-9][A-Za-z0-9_-]{0,63})?$")
+
+
+def is_dingtalk_path(path):
+    return bool(DINGTALK_PATH_RE.match(path or ""))
 
 
 @dataclass(frozen=True)
@@ -106,7 +112,7 @@ class Transport:
 
     def warm(self, destination):
         url = urllib.parse.urlsplit(destination.url)
-        if url.path != DINGTALK_PATH:
+        if not is_dingtalk_path(url.path):
             return
         if (self.origin == self.address(url) and self.connection.sock is not None
                 and time.monotonic() - self.last_used < IDLE_PROBE_SECONDS):
@@ -145,7 +151,7 @@ class Transport:
                 return None
             with response:
                 status = response.status
-                require_receipt = method == "POST" and url.path == DINGTALK_PATH and status == 200
+                require_receipt = method == "POST" and is_dingtalk_path(url.path) and status == 200
                 try:
                     data = response.read(MAX_RESPONSE_BYTES + 1)
                 except (OSError, http.client.HTTPException):

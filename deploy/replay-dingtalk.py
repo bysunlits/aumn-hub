@@ -67,7 +67,17 @@ def main():
     parser.add_argument("--after-id", type=int, default=0)
     args = parser.parse_args()
     url = urllib.parse.urlsplit(args.url)
-    if (url.path != "/webhooks/dingtalk" or not url.hostname or url.fragment or url.query
+    path_parts = [part for part in url.path.split("/") if part]
+    valid_path = (
+        len(path_parts) == 2 and path_parts == ["webhooks", "dingtalk"]
+    ) or (
+        len(path_parts) == 3
+        and path_parts[:2] == ["webhooks", "dingtalk"]
+        and 1 <= len(path_parts[2]) <= 64
+        and path_parts[2][0].isalnum()
+        and all(ch.isalnum() or ch in ("-", "_") for ch in path_parts[2])
+    )
+    if (not valid_path or not url.hostname or url.fragment or url.query
             or url.username is not None or url.password is not None
             or (url.scheme != "https" and
                 not (url.scheme == "http" and url.hostname in ("localhost", "127.0.0.1", "::1")))):
