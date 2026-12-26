@@ -465,6 +465,9 @@ async fn multi_profile_isolation_custom_keys_and_explicit_targets() -> io::Resul
             "1",
         ][..],
         &["ack", "--consumer", "hook", "--id", "1"][..],
+        &["accounts", "--json"][..],
+        &["watch", "--json"][..],
+        &["subscribe", "list", "--json"][..],
     ] {
         let out = clean_cmd().args(args).output()?;
         assert!(

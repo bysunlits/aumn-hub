@@ -22,18 +22,18 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let directory = tempfile::tempdir().unwrap();
-        let app = AppState {
-            db: Db::open(&directory.path().join("hub.db")).unwrap(),
-            auth: Auth::new([
+        let app = AppState::new(
+            Db::open(&directory.path().join("hub.db")).unwrap(),
+            Auth::new([
                 (Scope::ReadWrite, "readwrite-fixture".into()),
                 (Scope::Reader, "reader-fixture".into()),
-                (Scope::Webhook("dingtalk"), "ding-fixture".into()),
-                (Scope::Webhook("custom"), "custom-fixture".into()),
-                (Scope::Webhook("email"), "email-fixture".into()),
+                (Scope::webhook("dingtalk"), "ding-fixture".into()),
+                (Scope::webhook("custom"), "custom-fixture".into()),
+                (Scope::webhook("email"), "email-fixture".into()),
             ])
             .unwrap(),
-            mcp_allowed_origins: vec!["https://client.example".into()].into(),
-        };
+            vec!["https://client.example".into()],
+        );
         Self {
             _directory: directory,
             tcp: router(app.clone(), false),
@@ -608,16 +608,17 @@ async fn mcp_tools_are_stateless_and_accept_both_readwrite_and_reader_keys() {
 #[tokio::test]
 async fn custom_token_permissions_and_transport_restrictions() {
     let directory = tempfile::tempdir().unwrap();
-    let app = AppState {
-        db: Db::open(&directory.path().join("hub.db")).unwrap(),
-        auth: Auth::from_grants([
-            (TokenGrant::new(Scope::Webhook("custom")), "wh-token".into()),
+    let app = AppState::new(
+        Db::open(&directory.path().join("hub.db")).unwrap(),
+        Auth::from_grants([
+            (TokenGrant::new(Scope::webhook("custom")), "wh-token".into()),
             (
                 TokenGrant::new(Scope::Custom(Permissions {
                     read: false,
                     mcp: true,
                     conversations_write: false,
                     cursors_write: false,
+                    subscriptions_write: false,
                 })),
                 "mcp-only".into(),
             ),
@@ -627,6 +628,7 @@ async fn custom_token_permissions_and_transport_restrictions() {
                     mcp: false,
                     conversations_write: true,
                     cursors_write: false,
+                    subscriptions_write: false,
                 })),
                 "triage-only".into(),
             ),
@@ -640,8 +642,8 @@ async fn custom_token_permissions_and_transport_restrictions() {
             ),
         ])
         .unwrap(),
-        mcp_allowed_origins: vec![].into(),
-    };
+        vec![],
+    );
     let tcp = router(app.clone(), false);
     let uds = router(app, true);
 
@@ -852,4 +854,285 @@ async fn consumer_backlog_counts_unread_rows_without_checkpointing() {
     )
     .await;
     assert_eq!(get(&uds, &path, reader).await.1, full);
+}
+
+#[tokio::test]
+async fn multi_dingtalk_accounts_isolation_and_discovery() {
+    let directory = tempfile::tempdir().unwrap();
+    let app = AppState::new(
+        Db::open(&directory.path().join("hub.db")).unwrap(),
+        Auth::new([
+            (Scope::ReadWrite, "rw".into()),
+            (Scope::Reader, "ro".into()),
+            (Scope::webhook("dingtalk"), "legacy-wh".into()),
+            (
+                Scope::webhook_account("dingtalk", "school"),
+                "school-wh".into(),
+            ),
+            (Scope::webhook_account("dingtalk", "work"), "work-wh".into()),
+            (Scope::webhook_account("dingtalk", "club"), "club-wh".into()),
+        ])
+        .unwrap(),
+        vec!["https://client.example".into()],
+    );
+    let tcp = router(app.clone(), false);
+
+    // Token isolation across named & legacy webhook endpoints.
+    assert_eq!(
+        write(
+            &tcp,
+            "POST",
+            "/webhooks/dingtalk/school",
+            Some("legacy-wh"),
+            json!({"title":"测试","content":"a"}),
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        write(
+            &tcp,
+            "POST",
+            "/webhooks/dingtalk/work",
+            Some("school-wh"),
+            json!({"title":"测试","content":"a"}),
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        write(
+            &tcp,
+            "POST",
+            "/webhooks/dingtalk/-bad",
+            Some("school-wh"),
+            json!({"title":"测试","content":"a"}),
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+
+    // Identical (cid, mid) on different accounts must NOT deduplicate against each other.
+    let shared_payload = json!({
+        "title": "通知群",
+        "content": "管理员: 报名截止",
+        "actions": ["dingtalk_new_message$$shared-cid$$msg-1$$1796000000000"]
+    });
+    let (s1, r1) = write(
+        &tcp,
+        "POST",
+        "/webhooks/dingtalk/school",
+        Some("school-wh"),
+        shared_payload.clone(),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK);
+    assert_eq!(r1["id"], 1);
+    assert_eq!(r1["account"], "school");
+    assert_eq!(r1["duplicate"], false);
+
+    // Calling /webhooks/dingtalk without path suffix using a named token auto-tags that account.
+    let (s1_dup, r1_dup) = write(
+        &tcp,
+        "POST",
+        "/webhooks/dingtalk",
+        Some("school-wh"),
+        shared_payload.clone(),
+    )
+    .await;
+    assert_eq!(s1_dup, StatusCode::OK);
+    assert_eq!(r1_dup["id"], 1);
+    assert_eq!(r1_dup["account"], "school");
+    assert_eq!(r1_dup["duplicate"], true);
+
+    // Same payload on work account creates event #2.
+    let (s2, r2) = write(
+        &tcp,
+        "POST",
+        "/webhooks/dingtalk/work",
+        Some("work-wh"),
+        shared_payload.clone(),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::OK);
+    assert_eq!(r2["id"], 2);
+    assert_eq!(r2["account"], "work");
+    assert_eq!(r2["duplicate"], false);
+
+    // Same payload with legacy webhook:dingtalk token creates event #3 with no account field.
+    let (s3, r3) = write(
+        &tcp,
+        "POST",
+        "/webhooks/dingtalk",
+        Some("legacy-wh"),
+        shared_payload,
+    )
+    .await;
+    assert_eq!(s3, StatusCode::OK);
+    assert_eq!(r3["id"], 3);
+    assert!(r3.get("account").is_none());
+    assert_eq!(r3["duplicate"], false);
+
+    // Second message in school shared-cid to test context isolation.
+    let (s4, _) = write(
+        &tcp,
+        "POST",
+        "/webhooks/dingtalk/school",
+        Some("school-wh"),
+        json!({
+            "title": "通知群",
+            "content": "老师: 补充材料",
+            "actions": ["dingtalk_new_message$$shared-cid$$msg-2$$1796000000010"]
+        }),
+    )
+    .await;
+    assert_eq!(s4, StatusCode::OK);
+
+    // Patching conversation for school does NOT affect work or legacy shared-cid.
+    assert_eq!(
+        write(
+            &tcp,
+            "PATCH",
+            "/v1/conversations/dingtalk/school/shared-cid",
+            Some("rw"),
+            json!({"alias": "学校重要群", "policy": "priority"}),
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+
+    let (sc, school_convs) = get(&tcp, "/v1/conversations?account=school", Some("ro")).await;
+    assert_eq!(sc, StatusCode::OK);
+    assert_eq!(school_convs["conversations"].as_array().unwrap().len(), 1);
+    assert_eq!(school_convs["conversations"][0]["account"], "school");
+    assert_eq!(school_convs["conversations"][0]["alias"], "学校重要群");
+    assert_eq!(school_convs["conversations"][0]["policy"], "priority");
+
+    let (_, work_convs) = get(&tcp, "/v1/conversations?account=work", Some("ro")).await;
+    assert_eq!(work_convs["conversations"].as_array().unwrap().len(), 1);
+    assert_eq!(work_convs["conversations"][0]["account"], "work");
+    assert!(work_convs["conversations"][0]["alias"].is_null());
+    assert_eq!(work_convs["conversations"][0]["policy"], "normal");
+
+    // Inbox filtering by account and chat_type.
+    let (_, school_inbox) = get(&tcp, "/v1/inbox?account=school", Some("ro")).await;
+    assert_eq!(ids(&school_inbox), [4, 1]);
+    let (_, work_inbox) = get(&tcp, "/v1/inbox?account=work&chat_type=group", Some("ro")).await;
+    assert_eq!(ids(&work_inbox), [2]);
+
+    // Context around event 1 stays strictly inside school account even when account param is omitted.
+    let (_, ctx) = get(
+        &tcp,
+        "/v1/inbox/context?source=dingtalk&conversation_id=shared-cid&around_id=1",
+        Some("ro"),
+    )
+    .await;
+    assert_eq!(ids(&ctx), [1, 4]);
+
+    // Discovery endpoint `/v1/accounts` includes configured (even unused `club`) and ingested named accounts.
+    let (sa, accts) = get(&tcp, "/v1/accounts", Some("ro")).await;
+    assert_eq!(sa, StatusCode::OK);
+    let rows = accts["accounts"].as_array().unwrap();
+    let names: Vec<_> = rows
+        .iter()
+        .map(|row| row["account"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(names, ["club", "school", "work"]);
+    let club = rows.iter().find(|r| r["account"] == "club").unwrap();
+    assert_eq!(club["configured"], true);
+    assert_eq!(club["event_count"], 0);
+    let school = rows.iter().find(|r| r["account"] == "school").unwrap();
+    assert_eq!(school["configured"], true);
+    assert_eq!(school["event_count"], 2);
+    assert_eq!(school["last_event_id"], 4);
+
+    // MCP tools accept `account` filter.
+    let mcp_call = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "inbox_search",
+            "arguments": {"q": "报名", "account": "work"}
+        }
+    });
+    let (sm, mcp_res) = write(&tcp, "POST", "/mcp", Some("ro"), mcp_call).await;
+    assert_eq!(sm, StatusCode::OK);
+    assert_eq!(ids(&mcp_res["result"]["structuredContent"]), [2]);
+}
+
+#[tokio::test]
+async fn schema_v1_migrates_cleanly_to_v2() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("legacy-v1.db");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(include_str!("../migrations/0001_init.sql"))
+            .unwrap();
+        conn.execute_batch(
+            "INSERT INTO conversations (source, conversation_id, chat_type, title, alias, policy, last_event_id, updated_at_ms)
+             VALUES ('dingtalk', 'c-legacy', 'group', '旧群', '老备注', 'priority', 1, 1796000000000);
+             INSERT INTO inbox_events (id, source, external_id, conversation_id, chat_type, conversation_title, body, segmented_text, received_at_ms, raw_json)
+             VALUES (1, 'dingtalk', 'c-legacy:m0', 'c-legacy', 'group', '旧群', '旧消息内容', '旧消息 内容', 1796000000000, '{}');
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+    }
+
+    let db = Db::open(&db_path).unwrap();
+    let app = AppState::new(
+        db,
+        Auth::new([
+            (Scope::ReadWrite, "rw".into()),
+            (Scope::webhook("dingtalk"), "legacy-wh".into()),
+            (
+                Scope::webhook_account("dingtalk", "school"),
+                "school-wh".into(),
+            ),
+        ])
+        .unwrap(),
+        vec![],
+    );
+    let tcp = router(app, false);
+
+    // Legacy event and conversation metadata are intact.
+    let (s, page) = get(&tcp, "/v1/inbox", Some("rw")).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(ids(&page), [1]);
+    assert_eq!(page["events"][0]["display_title"], "老备注");
+    assert_eq!(page["events"][0]["policy"], "priority");
+
+    // Named account with the SAME cid and external_id can now coexist without colliding.
+    let (s2, r2) = write(
+        &tcp,
+        "POST",
+        "/webhooks/dingtalk/school",
+        Some("school-wh"),
+        json!({
+            "title": "新学校群",
+            "content": "老师: 新消息",
+            "actions": ["dingtalk_new_message$$c-legacy$$m0$$1796000000500"]
+        }),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::OK);
+    assert_eq!(r2["id"], 2);
+    assert_eq!(r2["duplicate"], false);
+    assert_eq!(r2["account"], "school");
+
+    // Subscriptions table exists and accepts CRUD after migration.
+    let (s3, sub) = write(
+        &tcp,
+        "POST",
+        "/v1/subscriptions",
+        Some("rw"),
+        json!({"name": "after-migration", "target_url": "https://receiver.example/hook"}),
+    )
+    .await;
+    assert_eq!(s3, StatusCode::CREATED);
+    assert_eq!(sub["name"], "after-migration");
 }

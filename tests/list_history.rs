@@ -72,11 +72,11 @@ fn list_rejects_nonpositive_page_boundaries() {
 async fn list_pages_filtered_history_while_new_events_arrive() {
     let dir = tempfile::tempdir().unwrap();
     let db = Db::open(&dir.path().join("hub.db")).unwrap();
-    let state = AppState {
-        db: db.clone(),
-        auth: Auth::new([(Scope::Reader, "reader-fixture".into())]).unwrap(),
-        mcp_allowed_origins: vec![].into(),
-    };
+    let state = AppState::new(
+        db.clone(),
+        Auth::new([(Scope::Reader, "reader-fixture".into())]).unwrap(),
+        vec![],
+    );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server =
